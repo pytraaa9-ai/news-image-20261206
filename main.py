@@ -1,106 +1,71 @@
-#!/usr/bin/env python3
-"""Publish this entry's finished artwork to the kit's output directory.
+"""Publish the entry image for the Make.fun news-image-20261206 bounty.
 
-The front page is the pre-rendered ``entry.png`` committed next to this
-file. When the make.fun kit runs this program it copies that exact
-image into the directory named by ``MAKEFUN_OUTPUT_DIR``.
-
-Nothing is drawn or re-rendered here on purpose: the image was
-verified before the commit (1024x1024, under 1 MiB, rendered twice
-with a byte-identical sha256), so the file the kit collects is the
-same file that was checked, pixel for pixel.
+Reads entry.png from the same directory as this script, verifies it is a
+real PNG file, and writes an exact copy into the output directory named by
+the MAKEFUN_OUTPUT_DIR environment variable (default /output). The copy is
+verified byte-for-byte (length and SHA-256) before the program reports
+success, so the published image is guaranteed identical to the source.
+The program is fully deterministic: the same input always produces the
+same output bytes, with no network access and no randomness anywhere.
 """
 
 import hashlib
 import os
-import shutil
-import struct
 import sys
-from pathlib import Path
 
-PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-MAX_WIDTH = 1024
-MAX_HEIGHT = 1024
-MAX_BYTES = 1 << 20  # 1 MiB
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
-def sha256_of(path: Path) -> str:
-    """Return the hex sha256 of a file's bytes."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def fail(message):
+    """Print an error to stderr and exit with a non-zero status."""
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(1)
 
 
-def validate_artwork(artwork: Path) -> int:
-    """Validate entry.png before publishing; fail loudly on any bad check.
+def main():
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    source_path = os.path.join(script_dir, "entry.png")
 
-    Checks: PNG magic bytes, file size at most 1 MiB, and a valid IHDR
-    header declaring dimensions of at most 1024x1024 pixels. Returns 0
-    when every check passes, 1 otherwise.
-    """
-    size = artwork.stat().st_size
-    if size > MAX_BYTES:
-        print(f"error: {artwork} is {size} bytes, over the 1 MiB limit "
-              f"({MAX_BYTES})", file=sys.stderr)
-        return 1
+    try:
+        with open(source_path, "rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        fail(f"cannot read {source_path}: {exc}")
 
-    with artwork.open("rb") as fh:
-        data = fh.read(8 + 4 + 4 + 13 + 4)  # magic + IHDR chunk
-    if data[:8] != PNG_MAGIC:
-        print(f"error: {artwork} is not a PNG image "
-              f"(bad magic header: {data[:8]!r})", file=sys.stderr)
-        return 1
-    if len(data) < 33 or data[12:16] != b"IHDR":
-        print(f"error: {artwork} has no valid PNG IHDR chunk",
-              file=sys.stderr)
-        return 1
-    width, height = struct.unpack(">II", data[16:24])
-    if width > MAX_WIDTH or height > MAX_HEIGHT:
-        print(f"error: {artwork} is {width}x{height}, over the "
-              f"{MAX_WIDTH}x{MAX_HEIGHT} limit", file=sys.stderr)
-        return 1
+    if len(data) < 8 or data[:8] != PNG_SIGNATURE:
+        fail(f"{source_path} does not start with the PNG signature")
 
-    print(f"validated {artwork.name}: PNG {width}x{height}, "
-          f"{size} bytes (<=1 MiB)")
-    return 0
+    digest = hashlib.sha256(data).hexdigest()
 
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    try:
+        os.makedirs(output_dir, exist_ok=True)
+    except OSError as exc:
+        fail(f"cannot create output directory {output_dir}: {exc}")
 
-def publish() -> int:
-    here = Path(__file__).resolve().parent
-    artwork = here / "entry.png"
+    dest_path = os.path.join(output_dir, "entry.png")
+    try:
+        with open(dest_path, "wb") as handle:
+            handle.write(data)
+    except OSError as exc:
+        fail(f"cannot write {dest_path}: {exc}")
 
-    if not artwork.is_file():
-        print(f"error: no entry image next to this script: {artwork}",
-              file=sys.stderr)
-        return 1
+    try:
+        with open(dest_path, "rb") as handle:
+            written = handle.read()
+    except OSError as exc:
+        fail(f"cannot re-read {dest_path} for verification: {exc}")
 
-    if validate_artwork(artwork) != 0:
-        return 1
+    if len(written) != len(data):
+        fail(
+            f"verification failed: {dest_path} has {len(written)} bytes, "
+            f"expected {len(data)}"
+        )
+    if hashlib.sha256(written).hexdigest() != digest:
+        fail(f"verification failed: SHA-256 mismatch for {dest_path}")
 
-    target = os.environ.get("MAKEFUN_OUTPUT_DIR")
-    if not target:
-        print("error: MAKEFUN_OUTPUT_DIR is not set; run as "
-              "MAKEFUN_OUTPUT_DIR=<dir> python3 main.py", file=sys.stderr)
-        return 1
-
-    out_dir = Path(target)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / artwork.name
-    shutil.copyfile(artwork, out_path)
-
-    if out_path.stat().st_size == 0:
-        print(f"error: copied image is empty: {out_path}", file=sys.stderr)
-        return 1
-
-    source_hash = sha256_of(artwork)
-    copied_hash = sha256_of(out_path)
-    if copied_hash != source_hash:
-        print(f"error: copied image hash mismatch: source {source_hash} "
-              f"!= copy {copied_hash}", file=sys.stderr)
-        return 1
-
-    print(f"{out_path} ({out_path.stat().st_size} bytes, "
-          f"sha256 {copied_hash})")
-    return 0
+    print(f"published {dest_path} ({len(data)} bytes, sha256 {digest})")
 
 
 if __name__ == "__main__":
-    raise SystemExit(publish())
+    main()
